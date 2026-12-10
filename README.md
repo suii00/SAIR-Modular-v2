@@ -12,7 +12,7 @@ Independent, clean-room end-to-end neural network for the **SAIR Foundation Modu
 
 ## Experiments
 
-See [xperiments/README.md](experiments/README.md) for ablation logs and results.
+See [Experiments/README.md](experiments/README.md) for ablation logs and results.
 
 ## Acknowledgments & Development Tools
 
