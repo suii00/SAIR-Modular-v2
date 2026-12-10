@@ -1,0 +1,65 @@
+{
+  "best_t1_t4_mean_acc": 0.31,
+  "random_weight_control": {
+    "t1": {
+      "exact": 9,
+      "total": 20,
+      "acc": 0.45,
+      "seconds": 9.82
+    },
+    "t2": {
+      "exact": 2,
+      "total": 20,
+      "acc": 0.1,
+      "seconds": 9.75
+    },
+    "t3": {
+      "exact": 2,
+      "total": 20,
+      "acc": 0.1,
+      "seconds": 9.82
+    },
+    "t4": {
+      "exact": 1,
+      "total": 20,
+      "acc": 0.05,
+      "seconds": 9.8
+    }
+  },
+  "total_seconds": 5969.2,
+  "params": 11830656,
+  "model_config": {
+    "vocab_size": 36,
+    "hidden_dim": 384,
+    "num_heads": 8,
+    "num_layers": 8,
+    "ffn_dim": 768,
+    "max_len": 1045,
+    "rope_base": 10000.0
+  },
+  "trace_spec": {
+    "radix": 16,
+    "operand_hex": 24,
+    "modulus_hex": 8
+  },
+  "cli_args": {
+    "steps": 15000,
+    "batch_size": 16,
+    "grad_accum": 4,
+    "lr": 0.0006,
+    "weight_decay": 0.01,
+    "warmup_steps": 500,
+    "q_loss_weight": 8.0,
+    "hidden_dim": 384,
+    "num_heads": 8,
+    "num_layers": 8,
+    "ffn_dim": 768,
+    "tier_weights": "0.10,0.25,0.25,0.40",
+    "precision": "bf16",
+    "eval_every": 2500,
+    "eval_cases": 50,
+    "seed": 42,
+    "warm_start": "",
+    "out_dir": "./runs/sair_v2"
+  }
+}
