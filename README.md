@@ -6,17 +6,17 @@ tags:
   - pytorch
 ---
 
-# SAIR-Modular v2 (HexModDecoder)
+# SAIR-Modular v2 (`HexModDecoder`)
 
-Independent, clean-room end-to-end neural network for the **SAIR Foundation Modular Arithmetic Challenge**, computing (a * b) mod p directly from raw operands (a, b, p) across Tiers 1–4.
+Independent, clean-room end-to-end neural network for the **SAIR Foundation Modular Arithmetic Challenge**, computing `(a * b) mod p` directly from raw operands `(a, b, p)` across Tiers 1-4.
 
 ## Experiments
 
-See [Experiments/README.md](experiments/README.md) for ablation logs and results.
+See [`experiments/README.md`](experiments/README.md) for ablation logs and results.
 
 ## Acknowledgments & Development Tools
 
-- We thank **MCSC** (MAC01-T00008, MCarreira/recurrent-raw, commit 9a757ab5c52d12f0beb6fc76b43a9ff326f327f) for demonstrating that an end-to-end single-model autoregressive scratchpad architecture satisfies the strict competition compliance standard. All code and weights in 2 were written and trained independently from scratch.
+- We thank **MCSC** (`MAC01-T00008`, `MCarreira/recurrent-raw`, commit `f9a757ab5c52d12f0beb6fc76b43a9ff326f327f`) for demonstrating that an end-to-end single-model autoregressive scratchpad architecture satisfies the strict competition compliance standard. All code and weights in `v2` were written and trained independently from scratch.
 - Architecture design, clean-room implementation, training/diagnostic scripts, and documentation were developed with assistance from **Gemini 4 Neon**.
 
 ## License
