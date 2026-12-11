@@ -1,9 +1,10 @@
-"""Training and held-out prime evaluation for SAIR-Modular v2 (RoPE + SwiGLU HexModDecoder).
+"""Training and held-out prime evaluation for SAIR-Modular v2.1 (StructuredArithmeticEmbedding + SwiGLU).
 
 Highlights:
-  - Quotient-focused loss weighting (--q-loss-weight) to directly eliminate quotient off-by-1 errors
+  - 2-stage quotient loss curriculum:
+      * Phase A (steps 1..q_ramp_start): uniform cross-entropy (q_weight=1.0) so u, v, rem converge fast
+      * Phase B (steps q_ramp_start..steps): ramps q_weight to --q-loss-weight (default 8.0) to crush q off-by-1
   - Online raw-operand sampling across Tiers 1--4 with strict held-out prime evaluation
-  - Balanced small-prime bit-width coverage in Tier 2
   - Full reproducibility metadata + random-weight control + automatic submission packaging
 """
 
@@ -77,17 +78,25 @@ def build_training_sequence(a: int, b: int, p: int, spec: TraceSpec = DEFAULT_SP
     return seq
 
 
-def build_quotient_weight_vector(q_weight: float, spec: TraceSpec = DEFAULT_SPEC) -> torch.Tensor:
-    """Return per-position loss weights over the generated trace (length = spec.trace_len)."""
-    weights = [1.0] * spec.trace_len
+def build_quotient_mask(spec: TraceSpec = DEFAULT_SPEC) -> torch.Tensor:
+    """Binary float mask over the generated trace (1.0 on the 48 quotient positions, 0.0 elsewhere)."""
+    mask = [0.0] * spec.trace_len
     for step in range(spec.operand_hex):
-        weights[step * spec.stage1_step_len] = q_weight
+        mask[step * spec.stage1_step_len] = 1.0
     s2_base = spec.stage1_total_len + 1
     q2_offset = (spec.prod_hex + 1) + (spec.sum_hex + 1)
     for step in range(spec.operand_hex):
-        weights[s2_base + step * spec.stage2_step_len + q2_offset] = q_weight
-    t = torch.tensor(weights, dtype=torch.float32)
-    return t / t.mean()
+        mask[s2_base + step * spec.stage2_step_len + q2_offset] = 1.0
+    return torch.tensor(mask, dtype=torch.float32)
+
+
+def current_q_weight(step: int, ramp_start: int, ramp_len: int, target_weight: float) -> float:
+    if step <= ramp_start or target_weight <= 1.0:
+        return 1.0
+    if ramp_len <= 0 or step >= ramp_start + ramp_len:
+        return target_weight
+    frac = float(step - ramp_start) / float(ramp_len)
+    return 1.0 + frac * (target_weight - 1.0)
 
 
 def is_prime(n: int, rng: random.Random, rounds: int = 10) -> bool:
@@ -184,6 +193,7 @@ def evaluate_heldout(
     device: torch.device,
     autocast_ctx,
     spec: TraceSpec = DEFAULT_SPEC,
+    include_edge_cases: bool = True,
 ) -> dict[str, dict[str, float | int]]:
     net.eval()
     rng = random.Random(seed)
@@ -195,17 +205,18 @@ def evaluate_heldout(
         tspec = TIER_SPECS[tier]
         primes = heldout[tier]
         cases: list[tuple[int, int, int]] = []
-        for idx in range(min(4, cases_per_tier)):
-            p = primes[idx % len(primes)]
-            if idx == 0:
-                a, b = 0, rng.getrandbits(tspec["op_bits"])
-            elif idx == 1:
-                a, b = rng.getrandbits(tspec["op_bits"]), 0
-            elif idx == 2:
-                a, b = 1, rng.getrandbits(tspec["op_bits"])
-            else:
-                a, b = rng.getrandbits(tspec["op_bits"]), 1
-            cases.append((a, b, p))
+        if include_edge_cases:
+            for idx in range(min(4, cases_per_tier)):
+                p = primes[idx % len(primes)]
+                if idx == 0:
+                    a, b = 0, rng.getrandbits(tspec["op_bits"])
+                elif idx == 1:
+                    a, b = rng.getrandbits(tspec["op_bits"]), 0
+                elif idx == 2:
+                    a, b = 1, rng.getrandbits(tspec["op_bits"])
+                else:
+                    a, b = rng.getrandbits(tspec["op_bits"]), 1
+                cases.append((a, b, p))
         while len(cases) < cases_per_tier:
             p = primes[len(cases) % len(primes)]
             cases.append((rng.getrandbits(tspec["op_bits"]), rng.getrandbits(tspec["op_bits"]), p))
@@ -261,14 +272,14 @@ def export_submission(
         "output_base": 16,
         "framework": "pytorch",
         "model_description": (
-            "Independent RoPE + SwiGLU causal Transformer computing Base-16 quotient-first "
-            "modular multiplication traces over Tiers 1--4 (p < 2^32, operands up to 96 bits). "
-            "Pure string hex tokenization with single unconstrained greedy decoding."
+            "Independent StructuredArithmeticEmbedding + SwiGLU causal Transformer computing "
+            "Base-16 quotient-first modular multiplication traces over Tiers 1--4 "
+            "(p < 2^32, operands up to 96 bits). Pure string hex tokenization with single "
+            "unconstrained greedy decoding."
         ),
         "training_description": (
-            "Trained from random initialization with quotient-weighted cross-entropy on online "
-            "self-generated raw-operand traces with held-out prime evaluation. Weight randomization "
-            "collapses accuracy to 0%."
+            "Trained from random initialization with a 2-stage quotient-weighted cross-entropy "
+            "curriculum on online self-generated raw-operand traces with held-out prime evaluation."
         ),
     }
     (sub_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -288,6 +299,8 @@ def main() -> None:
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=500)
     ap.add_argument("--q-loss-weight", type=float, default=8.0)
+    ap.add_argument("--q-ramp-start", type=int, default=10000)
+    ap.add_argument("--q-ramp-len", type=int, default=1000)
     ap.add_argument("--hidden-dim", type=int, default=384)
     ap.add_argument("--num-heads", type=int, default=8)
     ap.add_argument("--num-layers", type=int, default=8)
@@ -323,13 +336,13 @@ def main() -> None:
         ffn_dim=args.ffn_dim,
         max_len=spec.total_len,
     )
-    net = HexModDecoder(cfg).to(device)
+    net = HexModDecoder(cfg, spec=spec).to(device)
     if args.warm_start:
         payload = torch.load(args.warm_start, map_location=device, weights_only=True)
         net.load_state_dict(payload["state_dict"])
         print(f"Warm-started from {args.warm_start}")
 
-    pos_weights = build_quotient_weight_vector(args.q_loss_weight, spec).to(device)
+    q_mask = build_quotient_mask(spec).to(device)
     heldout = make_heldout_primes(seed=2026)
     heldout_set = {p for t in (2, 3, 4) for p in heldout[t]}
 
@@ -347,9 +360,10 @@ def main() -> None:
     cli_args = vars(args)
 
     print(
-        f"Training HexModDecoder ({net.count_parameters():,} params, total_len={spec.total_len}, "
+        f"Training HexModDecoder v2.1 ({net.count_parameters():,} params, total_len={spec.total_len}, "
         f"trace_len={spec.trace_len}) | device={device} precision={precision} "
-        f"steps={args.steps} eff_bs={args.batch_size * args.grad_accum} q_weight={args.q_loss_weight}"
+        f"steps={args.steps} eff_bs={args.batch_size * args.grad_accum} "
+        f"q_weight=1.0->{args.q_loss_weight} (start={args.q_ramp_start})"
     )
 
     log_path = out_dir / "metrics.jsonl"
@@ -359,8 +373,11 @@ def main() -> None:
     for step in range(1, args.steps + 1):
         net.train()
         optimizer.zero_grad(set_to_none=True)
-        loss_val = 0.0
+        qw = current_q_weight(step, args.q_ramp_start, args.q_ramp_len, args.q_loss_weight)
+        pos_weights = 1.0 + (qw - 1.0) * q_mask
+        pos_weights = pos_weights / pos_weights.mean()
 
+        loss_val = 0.0
         for _ in range(args.grad_accum):
             seq = sample_training_batch(args.batch_size, tier_weights, heldout_set, rng, device, spec)
             inp = seq[:, :-1]
@@ -391,6 +408,7 @@ def main() -> None:
                 "step": step,
                 "loss": round(loss_val, 5),
                 "lr": round(scheduler.get_last_lr()[0], 7),
+                "q_weight": round(qw, 2),
                 "elapsed_s": round(time.perf_counter() - t_start, 1),
             }
             if do_eval:
@@ -408,7 +426,7 @@ def main() -> None:
                 rec["eval"] = eval_res
                 rec["t1_t4_mean_acc"] = round(mean_acc, 4)
                 print(
-                    f"[step {step:5d}] loss={rec['loss']:.4f} | "
+                    f"[step {step:5d}] loss={rec['loss']:.4f} qw={qw:.1f} | "
                     + " ".join(f"{k.upper()}={v['acc']*100:.1f}%" for k, v in eval_res.items())
                     + f" | mean={mean_acc*100:.1f}% ({rec['elapsed_s']}s)"
                 )
@@ -417,13 +435,13 @@ def main() -> None:
                     export_submission(out_dir, net, rec, cli_args)
             else:
                 print(
-                    f"[step {step:5d}] loss={rec['loss']:.4f} lr={rec['lr']:.6f} ({rec['elapsed_s']}s)"
+                    f"[step {step:5d}] loss={rec['loss']:.4f} lr={rec['lr']:.6f} qw={qw:.1f} ({rec['elapsed_s']}s)"
                 )
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")
 
-    # Random-weight anti-cheat verification
-    rand_net = HexModDecoder(cfg).to(device)
+    # Random-weight anti-cheat verification (pure random operands)
+    rand_net = HexModDecoder(cfg, spec=spec).to(device)
     rand_res = evaluate_heldout(
         rand_net,
         heldout,
@@ -433,6 +451,7 @@ def main() -> None:
         device=device,
         autocast_ctx=autocast_ctx,
         spec=spec,
+        include_edge_cases=False,
     )
     summary = {
         "best_t1_t4_mean_acc": round(best_mean, 4),

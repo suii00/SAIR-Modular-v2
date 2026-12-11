@@ -1,15 +1,16 @@
 """Independent Base-16 Quotient-First Causal Transformer for Modular Multiplication (Tiers 1--4).
 
-Pure inference module for the SAIR Foundation Modular Arithmetic Challenge:
-  - Modern decoder-only Transformer: RMSNorm + Rotary Position Embeddings (RoPE) + SwiGLU + SDPA
-  - Pre-allocated KVCache for fast greedy autoregressive decoding
-  - String-based hexadecimal tokenization (zero `%` or `divmod` operators in this file)
+v2.1 architecture (exp02):
+  - StructuredArithmeticEmbedding (Abacus-style digit-significance + semantic field-role + position)
+  - Pre-LayerNorm Causal Attention (SDPA) + SwiGLU FFN + pre-allocated LayerKVCache
+  - Pure string-based hexadecimal tokenization (zero `%` or `divmod` operators in this file)
   - Single unconstrained greedy rollout from raw (a, b, p) with fixed-offset readout
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from enum import IntEnum
 import math
 import os
 from pathlib import Path
@@ -34,6 +35,22 @@ TOK_PAD = 35
 VOCAB_SIZE = 36
 
 
+class FieldRole(IntEnum):
+    """Semantic role of each token position in the fixed-format arithmetic trace."""
+
+    CTRL = 0
+    OP_A = 1
+    OP_B = 2
+    MOD_P = 3
+    QUOTIENT = 4
+    REMAINDER = 5
+    PRODUCT = 6
+    ACC_SUM = 7
+
+
+NUM_FIELD_ROLES = len(FieldRole)
+
+
 @dataclass(frozen=True)
 class TraceSpec:
     """Fixed-width Base-16 quotient-first Horner trace specification."""
@@ -55,6 +72,18 @@ class TraceSpec:
         return self.modulus_hex
 
     @property
+    def max_digit_slots(self) -> int:
+        return max(self.operand_hex, self.modulus_hex, self.prod_hex, self.sum_hex, self.acc_hex)
+
+    @property
+    def non_digit_slot(self) -> int:
+        return self.max_digit_slots
+
+    @property
+    def num_digit_slots(self) -> int:
+        return self.max_digit_slots + 1
+
+    @property
     def max_modulus(self) -> int:
         return self.radix ** self.modulus_hex
 
@@ -68,12 +97,12 @@ class TraceSpec:
 
     @property
     def stage1_step_len(self) -> int:
-        # [q1] + acc(8) + [FIELD_END]
+        # [q1] + rem(8) + [FIELD_END]
         return 1 + self.acc_hex + 1
 
     @property
     def stage2_step_len(self) -> int:
-        # u(9)+[FIELD_END] + v(10)+[FIELD_END] + [q2] + acc(8)+[FIELD_END]
+        # u(9)+[FIELD_END] + v(10)+[FIELD_END] + [q2] + rem(8)+[FIELD_END]
         return (self.prod_hex + 1) + (self.sum_hex + 1) + 1 + (self.acc_hex + 1)
 
     @property
@@ -93,6 +122,44 @@ class TraceSpec:
         """Start index (relative to generated trace) of the final Stage-2 residue."""
         last_step_start = self.stage1_total_len + 1 + (self.operand_hex - 1) * self.stage2_step_len
         return last_step_start + (self.prod_hex + 1) + (self.sum_hex + 1) + 1
+
+    def build_coordinate_tables(self) -> tuple[list[int], list[int]]:
+        """Build (digit_significance_ids, field_role_ids) for all positions in [0, total_len)."""
+        nd = self.non_digit_slot
+        digits: list[int] = []
+        roles: list[int] = []
+
+        def emit_single(role: FieldRole) -> None:
+            digits.append(nd)
+            roles.append(int(role))
+
+        def emit_field(width: int, role: FieldRole) -> None:
+            digits.extend(range(width))
+            roles.extend([int(role)] * width)
+            emit_single(FieldRole.CTRL)
+
+        # Prompt: START, a, b, p
+        emit_single(FieldRole.CTRL)
+        emit_field(self.operand_hex, FieldRole.OP_A)
+        emit_field(self.operand_hex, FieldRole.OP_B)
+        emit_field(self.modulus_hex, FieldRole.MOD_P)
+
+        # Stage 1: Horner reduction of a mod p
+        for _ in range(self.operand_hex):
+            emit_single(FieldRole.QUOTIENT)
+            emit_field(self.acc_hex, FieldRole.REMAINDER)
+
+        emit_single(FieldRole.CTRL)  # PHASE_END
+
+        # Stage 2: Horner multiply-accumulate of a_mod * b mod p
+        for _ in range(self.operand_hex):
+            emit_field(self.prod_hex, FieldRole.PRODUCT)
+            emit_field(self.sum_hex, FieldRole.ACC_SUM)
+            emit_single(FieldRole.QUOTIENT)
+            emit_field(self.acc_hex, FieldRole.REMAINDER)
+
+        assert len(digits) == self.total_len and len(roles) == self.total_len
+        return digits, roles
 
 
 DEFAULT_SPEC = TraceSpec()
@@ -131,38 +198,30 @@ def make_prompt(a: int, b: int, p: int, spec: TraceSpec = DEFAULT_SPEC) -> list[
     )
 
 
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+class StructuredArithmeticEmbedding(nn.Module):
+    """Combines token identity, absolute sequence position, Abacus digit significance, and field role."""
+
+    def __init__(self, vocab_size: int, hidden_dim: int, max_len: int, spec: TraceSpec = DEFAULT_SPEC) -> None:
         super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.tok_embed = nn.Embedding(vocab_size, hidden_dim)
+        self.pos_embed = nn.Embedding(max_len, hidden_dim)
+        self.digit_embed = nn.Embedding(spec.num_digit_slots, hidden_dim)
+        self.role_embed = nn.Embedding(NUM_FIELD_ROLES, hidden_dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x.float() * norm).to(x.dtype) * self.weight
+        digit_ids, role_ids = spec.build_coordinate_tables()
+        self.register_buffer("pos_table", torch.arange(max_len, dtype=torch.long), persistent=False)
+        self.register_buffer("digit_table", torch.tensor(digit_ids[:max_len], dtype=torch.long), persistent=False)
+        self.register_buffer("role_table", torch.tensor(role_ids[:max_len], dtype=torch.long), persistent=False)
 
-
-class RotaryCache(nn.Module):
-    """Precomputed sin/cos tables for Rotary Position Embeddings (RoPE)."""
-
-    def __init__(self, head_dim: int, max_len: int, base: float = 10000.0) -> None:
-        super().__init__()
-        half = head_dim // 2
-        inv_freq = 1.0 / (base ** (torch.arange(0, half, dtype=torch.float32) / float(half)))
-        positions = torch.arange(max_len, dtype=torch.float32)
-        angles = torch.outer(positions, inv_freq)
-        self.register_buffer("cos_table", angles.cos()[None, None, :, :], persistent=False)
-        self.register_buffer("sin_table", angles.sin()[None, None, :, :], persistent=False)
-
-    def apply(self, x: torch.Tensor, offset: int) -> torch.Tensor:
-        seq_len = x.shape[2]
-        cos = self.cos_table[:, :, offset : offset + seq_len, :].to(x.dtype)
-        sin = self.sin_table[:, :, offset : offset + seq_len, :].to(x.dtype)
-        x_even = x[..., 0::2]
-        x_odd = x[..., 1::2]
-        out_even = x_even * cos - x_odd * sin
-        out_odd = x_even * sin + x_odd * cos
-        return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+    def forward(self, tokens: torch.Tensor, offset: int = 0) -> torch.Tensor:
+        seq_len = tokens.shape[1]
+        sl = slice(offset, offset + seq_len)
+        return (
+            self.tok_embed(tokens)
+            + self.pos_embed(self.pos_table[sl]).unsqueeze(0)
+            + self.digit_embed(self.digit_table[sl]).unsqueeze(0)
+            + self.role_embed(self.role_table[sl]).unsqueeze(0)
+        )
 
 
 class LayerKVCache:
@@ -191,34 +250,26 @@ class LayerKVCache:
 
 
 class DecoderLayer(nn.Module):
-    """Pre-RMSNorm causal attention + SwiGLU MLP block."""
+    """Pre-LayerNorm causal attention (SDPA) + SwiGLU MLP block."""
 
     def __init__(self, hidden_dim: int, num_heads: int, ffn_dim: int) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = hidden_dim // num_heads
-        self.attn_norm = RMSNorm(hidden_dim)
+        self.attn_norm = nn.LayerNorm(hidden_dim)
         self.qkv_proj = nn.Linear(hidden_dim, 3 * hidden_dim, bias=False)
         self.out_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.ffn_norm = RMSNorm(hidden_dim)
+        self.ffn_norm = nn.LayerNorm(hidden_dim)
         self.gate_up_proj = nn.Linear(hidden_dim, 2 * ffn_dim, bias=False)
         self.down_proj = nn.Linear(ffn_dim, hidden_dim, bias=False)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        rope: RotaryCache,
-        offset: int = 0,
-        kv_cache: LayerKVCache | None = None,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, kv_cache: LayerKVCache | None = None) -> torch.Tensor:
         bsz, seq_len, dim = x.shape
         h = self.attn_norm(x)
         q, k, v = self.qkv_proj(h).split(dim, dim=-1)
         q = q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = k.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         v = v.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        q = rope.apply(q, offset)
-        k = rope.apply(k, offset)
         if kv_cache is not None:
             k, v = kv_cache.append(k, v)
         attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=(seq_len > 1))
@@ -239,20 +290,19 @@ class DecoderConfig:
     num_layers: int = 8
     ffn_dim: int = 768
     max_len: int = DEFAULT_SPEC.total_len
-    rope_base: float = 10000.0
 
 
 class HexModDecoder(nn.Module):
-    """Standalone RoPE + SwiGLU Causal Transformer for Base-16 modular arithmetic."""
+    """Standalone Structured-Embedding + SwiGLU Causal Transformer for Base-16 modular arithmetic."""
 
-    def __init__(self, cfg: DecoderConfig | None = None) -> None:
+    def __init__(self, cfg: DecoderConfig | None = None, spec: TraceSpec = DEFAULT_SPEC) -> None:
         super().__init__()
         self.cfg = cfg or DecoderConfig()
-        self.embed = nn.Embedding(self.cfg.vocab_size, self.cfg.hidden_dim)
-        self.rope = RotaryCache(
-            head_dim=self.cfg.hidden_dim // self.cfg.num_heads,
+        self.embed = StructuredArithmeticEmbedding(
+            vocab_size=self.cfg.vocab_size,
+            hidden_dim=self.cfg.hidden_dim,
             max_len=self.cfg.max_len,
-            base=self.cfg.rope_base,
+            spec=spec,
         )
         self.layers = nn.ModuleList(
             [
@@ -260,8 +310,8 @@ class HexModDecoder(nn.Module):
                 for _ in range(self.cfg.num_layers)
             ]
         )
-        self.final_norm = RMSNorm(self.cfg.hidden_dim)
-        self.lm_head = nn.Linear(self.cfg.hidden_dim, self.cfg.vocab_size, bias=False)
+        self.final_norm = nn.LayerNorm(self.cfg.hidden_dim)
+        self.lm_head = nn.Linear(self.cfg.hidden_dim, self.cfg.vocab_size)
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -271,13 +321,15 @@ class HexModDecoder(nn.Module):
             if isinstance(module, nn.Linear):
                 s = residual_std if (name.endswith("out_proj") or name.endswith("down_proj")) else std
                 nn.init.normal_(module.weight, mean=0.0, std=s)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
             elif isinstance(module, nn.Embedding):
                 nn.init.normal_(module.weight, mean=0.0, std=std)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        h = self.embed(tokens)
+        h = self.embed(tokens, offset=0)
         for layer in self.layers:
-            h = layer(h, self.rope, offset=0, kv_cache=None)
+            h = layer(h, kv_cache=None)
         return self.lm_head(self.final_norm(h))
 
     @torch.no_grad()
@@ -285,7 +337,7 @@ class HexModDecoder(nn.Module):
         """Single unconstrained greedy rollout with pre-allocated KV cache."""
         bsz, prompt_len = prompt_tokens.shape
         device = prompt_tokens.device
-        h = self.embed(prompt_tokens)
+        h = self.embed(prompt_tokens, offset=0)
         caches = [
             LayerKVCache(
                 batch_size=bsz,
@@ -298,7 +350,7 @@ class HexModDecoder(nn.Module):
             for _ in self.layers
         ]
         for layer, cache in zip(self.layers, caches):
-            h = layer(h, self.rope, offset=0, kv_cache=cache)
+            h = layer(h, kv_cache=cache)
 
         out = torch.empty((bsz, num_steps), dtype=torch.long, device=device)
         next_tok = self.lm_head(self.final_norm(h[:, -1:, :])).argmax(dim=-1)
@@ -306,9 +358,9 @@ class HexModDecoder(nn.Module):
 
         pos = prompt_len
         for step_idx in range(1, num_steps):
-            h = self.embed(next_tok)
+            h = self.embed(next_tok, offset=pos)
             for layer, cache in zip(self.layers, caches):
-                h = layer(h, self.rope, offset=pos, kv_cache=cache)
+                h = layer(h, kv_cache=cache)
             next_tok = self.lm_head(self.final_norm(h[:, -1:, :])).argmax(dim=-1)
             out[:, step_idx] = next_tok.squeeze(1)
             pos += 1
@@ -352,7 +404,7 @@ class HexModularModel(ModularMultiplicationModel):
             weights_only=True,
         )
         cfg = DecoderConfig(**payload.get("model_config", {}))
-        self.net = HexModDecoder(cfg).to(self.device)
+        self.net = HexModDecoder(cfg, spec=self.spec).to(self.device)
         self.net.load_state_dict(payload["state_dict"])
         self.net.eval()
 
