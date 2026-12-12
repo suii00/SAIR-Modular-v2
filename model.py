@@ -1,6 +1,7 @@
-"""Independent Base-16 Quotient-First Causal Transformer for Modular Multiplication (Tiers 1--4).
+"""Independent Base-16 Quotient-First Causal Transformer for Modular Multiplication (Tiers 1--5).
 
-v2.1 architecture (exp02):
+v3 architecture:
+  - Covers Tiers 1--5: 64-bit prime moduli (p < 2^64, 16 hex digits) and 128-bit raw operands (32 hex digits)
   - StructuredArithmeticEmbedding (Abacus-style digit-significance + semantic field-role + position)
   - Pre-LayerNorm Causal Attention (SDPA) + SwiGLU FFN + pre-allocated LayerKVCache
   - Pure string-based hexadecimal tokenization (zero `%` or `divmod` operators in this file)
@@ -53,11 +54,11 @@ NUM_FIELD_ROLES = len(FieldRole)
 
 @dataclass(frozen=True)
 class TraceSpec:
-    """Fixed-width Base-16 quotient-first Horner trace specification."""
+    """Fixed-width Base-16 quotient-first Horner trace specification for Tiers 1--5."""
 
     radix: int = 16
-    operand_hex: int = 24     # 96-bit raw operands (covers Tiers 1--4)
-    modulus_hex: int = 8      # 32-bit prime modulus (p < 2^32)
+    operand_hex: int = 32     # 128-bit raw operands (covers Tiers 1--5)
+    modulus_hex: int = 16     # 64-bit prime modulus (p < 2^64)
 
     @property
     def prod_hex(self) -> int:
@@ -97,12 +98,12 @@ class TraceSpec:
 
     @property
     def stage1_step_len(self) -> int:
-        # [q1] + rem(8) + [FIELD_END]
+        # [q1] + rem(16) + [FIELD_END] = 18
         return 1 + self.acc_hex + 1
 
     @property
     def stage2_step_len(self) -> int:
-        # u(9)+[FIELD_END] + v(10)+[FIELD_END] + [q2] + rem(8)+[FIELD_END]
+        # u(17)+[FIELD_END] + v(18)+[FIELD_END] + [q2] + rem(16)+[FIELD_END] = 55
         return (self.prod_hex + 1) + (self.sum_hex + 1) + 1 + (self.acc_hex + 1)
 
     @property
@@ -293,7 +294,7 @@ class DecoderConfig:
 
 
 class HexModDecoder(nn.Module):
-    """Standalone Structured-Embedding + SwiGLU Causal Transformer for Base-16 modular arithmetic."""
+    """Standalone Structured-Embedding + SwiGLU Causal Transformer for Base-16 modular arithmetic (T1--T5)."""
 
     def __init__(self, cfg: DecoderConfig | None = None, spec: TraceSpec = DEFAULT_SPEC) -> None:
         super().__init__()
@@ -381,7 +382,7 @@ except ImportError:
 
 
 class HexModularModel(ModularMultiplicationModel):
-    """SAIR competition entry point: raw (a, b, p) -> single greedy rollout -> base-16 digits."""
+    """SAIR competition entry point (T1--T5): raw (a, b, p) -> single greedy rollout -> base-16 digits."""
 
     def __init__(self) -> None:
         self.net: HexModDecoder | None = None
@@ -451,4 +452,4 @@ class HexModularModel(ModularMultiplicationModel):
         return answers
 
     def max_batch_size(self) -> int:
-        return 128
+        return 64

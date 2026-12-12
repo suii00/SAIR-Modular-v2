@@ -1,4 +1,4 @@
-"""Per-tier, per-prime, and first-error field diagnostic for SAIR-Modular v2."""
+"""Per-tier, per-prime, and first-error field diagnostic for SAIR-Modular v3 (Tiers 1--5)."""
 
 from __future__ import annotations
 
@@ -45,15 +45,15 @@ def trace_field_name(pos: int, spec: TraceSpec = DEFAULT_SPEC) -> str:
 @torch.no_grad()
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", type=str, default="./runs/sair_v2/submission/weights.pt")
-    ap.add_argument("--cases-per-tier", type=int, default=50)
+    ap.add_argument("--ckpt", type=str, default="./runs/sair_v3/submission/weights.pt")
+    ap.add_argument("--cases-per-tier", type=int, default=40)
     args = ap.parse_args()
 
     spec = DEFAULT_SPEC
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(args.ckpt, map_location=device, weights_only=True)
     cfg = DecoderConfig(**payload.get("model_config", {}))
-    net = HexModDecoder(cfg).to(device)
+    net = HexModDecoder(cfg, spec=spec).to(device)
     net.load_state_dict(payload["state_dict"])
     net.eval()
 
@@ -62,7 +62,7 @@ def main() -> None:
     ans_start = spec.answer_offset
     ans_end = ans_start + spec.acc_hex
 
-    for tier in (1, 2, 3, 4):
+    for tier in (1, 2, 3, 4, 5):
         tspec = TIER_SPECS[tier]
         primes = heldout[tier]
         cases = [

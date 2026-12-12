@@ -1,12 +1,4 @@
-"""Training and held-out prime evaluation for SAIR-Modular v2.1 (StructuredArithmeticEmbedding + SwiGLU).
-
-Highlights:
-  - 2-stage quotient loss curriculum:
-      * Phase A (steps 1..q_ramp_start): uniform cross-entropy (q_weight=1.0) so u, v, rem converge fast
-      * Phase B (steps q_ramp_start..steps): ramps q_weight to --q-loss-weight (default 8.0) to crush q off-by-1
-  - Online raw-operand sampling across Tiers 1--4 with strict held-out prime evaluation
-  - Full reproducibility metadata + random-weight control + automatic submission packaging
-"""
+"""Training and held-out prime evaluation for SAIR-Modular v3 (Tiers 1--5: 64-bit primes, 128-bit operands)."""
 
 from __future__ import annotations
 
@@ -40,6 +32,7 @@ TIER_SPECS = {
     2: {"min_p_bits": 4, "max_p_bits": 8, "op_bits": 48},
     3: {"min_p_bits": 9, "max_p_bits": 16, "op_bits": 64},
     4: {"min_p_bits": 17, "max_p_bits": 32, "op_bits": 96},
+    5: {"min_p_bits": 33, "max_p_bits": 64, "op_bits": 128},
 }
 T1_PRIMES = (2, 3, 5, 7)
 
@@ -79,7 +72,7 @@ def build_training_sequence(a: int, b: int, p: int, spec: TraceSpec = DEFAULT_SP
 
 
 def build_quotient_mask(spec: TraceSpec = DEFAULT_SPEC) -> torch.Tensor:
-    """Binary float mask over the generated trace (1.0 on the 48 quotient positions, 0.0 elsewhere)."""
+    """Binary float mask over the generated trace (1.0 on the 64 quotient positions, 0.0 elsewhere)."""
     mask = [0.0] * spec.trace_len
     for step in range(spec.operand_hex):
         mask[step * spec.stage1_step_len] = 1.0
@@ -99,7 +92,7 @@ def current_q_weight(step: int, ramp_start: int, ramp_len: int, target_weight: f
     return 1.0 + frac * (target_weight - 1.0)
 
 
-def is_prime(n: int, rng: random.Random, rounds: int = 10) -> bool:
+def is_prime(n: int, rng: random.Random, rounds: int = 12) -> bool:
     if n < 2:
         return False
     for sp in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
@@ -138,7 +131,7 @@ def sample_prime(min_bits: int, max_bits: int, rng: random.Random, exclude: set[
 def make_heldout_primes(seed: int = 2026) -> dict[int, list[int]]:
     rng = random.Random(seed)
     held: dict[int, list[int]] = {1: list(T1_PRIMES)}
-    for tier in (2, 3, 4):
+    for tier in (2, 3, 4, 5):
         spec = TIER_SPECS[tier]
         chosen: list[int] = []
         used: set[int] = set()
@@ -158,7 +151,7 @@ def sample_training_batch(
     device: torch.device,
     spec: TraceSpec = DEFAULT_SPEC,
 ) -> torch.Tensor:
-    tiers = (1, 2, 3, 4)
+    tiers = (1, 2, 3, 4, 5)
     rows: list[list[int]] = []
     for _ in range(batch_size):
         t = rng.choices(tiers, weights=tier_weights, k=1)[0]
@@ -201,7 +194,7 @@ def evaluate_heldout(
     start_off = spec.answer_offset
     end_off = start_off + spec.acc_hex
 
-    for tier in (1, 2, 3, 4):
+    for tier in (1, 2, 3, 4, 5):
         tspec = TIER_SPECS[tier]
         primes = heldout[tier]
         cases: list[tuple[int, int, int]] = []
@@ -273,8 +266,8 @@ def export_submission(
         "framework": "pytorch",
         "model_description": (
             "Independent StructuredArithmeticEmbedding + SwiGLU causal Transformer computing "
-            "Base-16 quotient-first modular multiplication traces over Tiers 1--4 "
-            "(p < 2^32, operands up to 96 bits). Pure string hex tokenization with single "
+            "Base-16 quotient-first modular multiplication traces over Tiers 1--5 "
+            "(p < 2^64, operands up to 128 bits). Pure string hex tokenization with single "
             "unconstrained greedy decoding."
         ),
         "training_description": (
@@ -292,23 +285,23 @@ def export_submission(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--steps", type=int, default=15000)
-    ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--steps", type=int, default=20000)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=500)
     ap.add_argument("--q-loss-weight", type=float, default=8.0)
-    ap.add_argument("--q-ramp-start", type=int, default=10000)
-    ap.add_argument("--q-ramp-len", type=int, default=1000)
+    ap.add_argument("--q-ramp-start", type=int, default=13000)
+    ap.add_argument("--q-ramp-len", type=int, default=1500)
     ap.add_argument("--hidden-dim", type=int, default=384)
     ap.add_argument("--num-heads", type=int, default=8)
     ap.add_argument("--num-layers", type=int, default=8)
     ap.add_argument("--ffn-dim", type=int, default=768)
-    ap.add_argument("--tier-weights", type=str, default="0.10,0.25,0.25,0.40")
+    ap.add_argument("--tier-weights", type=str, default="0.06,0.14,0.20,0.25,0.35")
     ap.add_argument("--precision", choices=["bf16", "fp16", "fp32"], default="bf16")
     ap.add_argument("--eval-every", type=int, default=2500)
-    ap.add_argument("--eval-cases", type=int, default=50)
+    ap.add_argument("--eval-cases", type=int, default=40)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--warm-start", type=str, default="")
     ap.add_argument("--out-dir", type=str, required=True)
@@ -318,7 +311,7 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tier_weights = [float(x) for x in args.tier_weights.split(",")]
-    assert len(tier_weights) == 4
+    assert len(tier_weights) == 5
 
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -344,7 +337,7 @@ def main() -> None:
 
     q_mask = build_quotient_mask(spec).to(device)
     heldout = make_heldout_primes(seed=2026)
-    heldout_set = {p for t in (2, 3, 4) for p in heldout[t]}
+    heldout_set = {p for t in (2, 3, 4, 5) for p in heldout[t]}
 
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95)
@@ -360,7 +353,7 @@ def main() -> None:
     cli_args = vars(args)
 
     print(
-        f"Training HexModDecoder v2.1 ({net.count_parameters():,} params, total_len={spec.total_len}, "
+        f"Training HexModDecoder v3 ({net.count_parameters():,} params, total_len={spec.total_len}, "
         f"trace_len={spec.trace_len}) | device={device} precision={precision} "
         f"steps={args.steps} eff_bs={args.batch_size * args.grad_accum} "
         f"q_weight=1.0->{args.q_loss_weight} (start={args.q_ramp_start})"
@@ -416,15 +409,15 @@ def main() -> None:
                     net,
                     heldout,
                     cases_per_tier=args.eval_cases,
-                    batch_size=min(64, args.eval_cases),
+                    batch_size=min(40, args.eval_cases),
                     seed=args.seed + 10000 + step,
                     device=device,
                     autocast_ctx=autocast_ctx,
                     spec=spec,
                 )
-                mean_acc = sum(v["acc"] for v in eval_res.values()) / 4.0
+                mean_acc = sum(v["acc"] for v in eval_res.values()) / 5.0
                 rec["eval"] = eval_res
-                rec["t1_t4_mean_acc"] = round(mean_acc, 4)
+                rec["t1_t5_mean_acc"] = round(mean_acc, 4)
                 print(
                     f"[step {step:5d}] loss={rec['loss']:.4f} qw={qw:.1f} | "
                     + " ".join(f"{k.upper()}={v['acc']*100:.1f}%" for k, v in eval_res.items())
@@ -454,7 +447,7 @@ def main() -> None:
         include_edge_cases=False,
     )
     summary = {
-        "best_t1_t4_mean_acc": round(best_mean, 4),
+        "best_t1_t5_mean_acc": round(best_mean, 4),
         "random_weight_control": rand_res,
         "total_seconds": round(time.perf_counter() - t_start, 1),
         "params": net.count_parameters(),
